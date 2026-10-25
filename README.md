@@ -1,167 +1,84 @@
-# Cell Tower Coverage Mapping and Service-Area Engine
+# Chennai Cell Tower Coverage (DSA Case Study)
 
-Interactive Python GIS application for a college **Data Structures and Algorithms** case study. It maps recorded cell locations around **Chennai, Tamil Nadu**, estimates a **documented proximity score** (not measured signal), and demonstrates three structures:
+Click anywhere on a Chennai map (or pick a place) and the app shows a coverage score,
+the nearest towers of your SIM operator(s), and their Delaunay neighbours.
+Pick one or more operators (Airtel / Jio / BSNL); the score uses the best tower across all of them.
 
-1. **Zone-Mapped Column Blocks** — spatial index with per-block min/max summaries.
-2. **Half-Edge / DCEL** built on a SciPy Delaunay triangulation.
-3. **Roaring Bitmaps** (PyRoaring) for operator and radio filters.
-
-The UI is a single Streamlit page: the Folium map is the main surface, with a compact control sidebar and a nearest-record panel.
-
-## Use cases
-
-- Click or geocode a place in Chennai and inspect the nearest *recorded* cells in the loaded dataset.
-- Toggle assumed coverage circles, a red/yellow/green proximity grid, Delaunay neighbour edges, and geometric Voronoi cells.
-- Explain construction, search, and filtering complexity honestly in a viva.
-
-This is **not** a radio-planning tool. A missing record is not a real-world dead zone. A high proximity score is **not** dBm, RSSI, or RSRP.
-
-## Architecture
-
-```
-app.py                     Streamlit + Folium dashboard
-src/data_loader.py         Schema, validation, synthetic DEMO, OpenCelliD/OSM parsers
-src/spatial_grid.py        Zone-mapped column blocks + expanding-block NN
-src/triangulation.py       SciPy Delaunay → project DCEL (Vertex, HalfEdge, Face)
-src/bitmap_filters.py      PyRoaring indexes and set algebra
-src/distance.py            Haversine + UTM 44N (EPSG:32644) projections
-src/signal_model.py        Configurable distance-based score 0–100
-src/map_layers.py          Markers, circles, grid, Voronoi, Delaunay overlays
-src/geocoding.py           Nominatim with cache and rate limit
-scripts/prepare_dataset.py Dataset acquisition
-scripts/benchmark.py       Timed comparisons with result equality checks
-```
-
-SciPy computes Delaunay/Voronoi **geometry**. The **DCEL linking**, **spatial index**, and **Roaring filters** are implemented in this repository.
-
-## Setup (Windows PowerShell)
-
-Python 3.11 is recommended.
+## Run (Windows PowerShell)
 
 ```powershell
-cd C:\Users\Dell\cell-tower-coverage
+cd cell-tower-coverage
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
 pip install -r requirements.txt
+streamlit run app.py
 ```
 
-## Dataset
+Tests: `python -m pytest`  Benchmark: `python scripts/benchmark.py`
 
-Preferred authentic source: **OpenCelliD** (CC BY-SA 4.0). Downloads require `OPENCELLID_API_KEY`.
+The map loads Leaflet and the base map from the internet, so the laptop must be online.
 
-1. Copy `.env.example` to `.env` and set the token (never commit `.env`).
-2. Run:
+## Files
 
-```powershell
-python scripts/prepare_dataset.py
-```
+| File | What it does |
+|---|---|
+| `app.py` | Streamlit UI (sidebar filters, results panel, clickable map) |
+| `src/spatial_grid.py` | **DSA 1**: Zone-Mapped Column Blocks: nearest + range search |
+| `src/triangulation.py` | **DSA 2**: Half-Edge / DCEL built from SciPy Delaunay |
+| `src/bitmap_filters.py` | **DSA 3**: Roaring Bitmap operator / radio filters |
+| `src/signal_model.py` | Coverage score and the exact per-pixel heat-map raster |
+| `src/map_layers.py` | Folium drawing (heat-map, towers, edges, top-right legend) |
+| `.streamlit/config.toml` | Black theme and hidden toolbar (no three-dots menu / Deploy) |
+| `src/data_loader.py` | Load + validate `data/towers.csv`, add UTM x/y metres |
+| `src/distance.py` | Haversine, lat/lon to UTM 44N, point-to-box distance |
+| `src/config.py` | All settings (radii, thresholds, block size) |
+| `data/towers.csv` | 94 towers: Airtel 36 (LTE), Jio 35 (LTE), BSNL 23 (GSM). Illustrative positions, not surveyed tower sites |
 
-The script tries, in order:
+## How the three structures are used in the app
 
-1. OpenCelliD (if a token is present).
-2. OpenStreetMap Overpass communication towers in the Chennai box (ODbL; genuine OSM features, **not** a complete operator inventory).
-3. A **labelled synthetic DEMO** CSV (always generated).
+1. **Roaring Bitmaps**: `by_operator["Jio"] & (by_radio["LTE"] | by_radio["GSM"])` gives the allowed tower IDs.
+2. **Spatial grid**: towers are in 1.5 km blocks (`dict[(col,row)] -> block`). A min-heap expands blocks
+   closest-first and skips any block whose bounding-box distance is worse than the best tower found, so the
+   result is exact. Used for the 3 nearest towers and the score of the selected point (range query).
+3. **DCEL**: Delaunay triangles of the allowed towers become Vertex / HalfEdge / Face objects
+   (`origin, twin, next, face`). The app walks the vertex star to list the nearest tower's neighbours,
+   and draws all edges when you tick "Show Delaunay edges".
 
-Without a token the app still runs on synthetic points confined to the Chennai demonstration rectangle. Those points are **not** real infrastructure.
+## Score
 
-OpenCelliD `range` is documented as an *estimated* cell range in metres. `averageSignal` is deprecated and always `0`. The default model does **not** treat `range` as a calibrated coverage radius.
+`score = 100 × max(0, 1 − distance / radius)`, taking the best tower in range.
+Radius: LTE 2.2 km, UMTS 2.0 km, GSM 1.8 km, NR 1.2 km. Green ≥ 60, yellow ≥ 25, red below.
+It is a proximity estimate, **not** measured signal (no dBm/RSSI).
 
-## Launch
+### Heat-map accuracy
 
-```powershell
-cd C:\Users\Dell\cell-tower-coverage
-.\.venv\Scripts\Activate.ps1
-python -m streamlit run app.py
-```
+The map overlay is `score_raster()` in `src/signal_model.py`: the same formula evaluated at every pixel
+centre (about 97 m per pixel), with no smoothing, and rows placed in Web-Mercator space so each pixel sits at
+its true latitude. Colours are looked up from `SCORE_STOPS` in `src/config.py`, whose stops sit exactly on the
+thresholds (0 red, 25 amber, 60 green, 100 dark green), so a pixel's colour always matches the Weak / Fair /
+Good label. `tests/test_heatmap.py` checks the raster against `estimate_coverage` and the colours against the
+thresholds. (The old version used a 60x60 grid plus Gaussian blur and was up to ~32 points off.)
 
-Initial map centre: **13.0827 N, 80.2707 E** (Chennai).
+## Complexity (honest)
 
-## Tests and benchmarks
+| | Build | Query |
+|---|---|---|
+| Spatial grid | Θ(n) | usually ≪ n distance checks; Θ(n) worst case |
+| DCEL | Θ(t) for t triangles | face walk O(1), vertex neighbours O(degree) |
+| Roaring filter | Θ(n) | linear in bitmap size, compressed |
 
-```powershell
-python -m pytest
-python scripts/benchmark.py
-```
+## Benchmark (`benchmarks/results.json`)
 
-## Switching real vs demo data
+| Dataset | Grid query | Brute force | Bitmap filter | DataFrame filter |
+|---|---|---|---|---|
+| App data, 94 towers | 0.038 ms | 0.024 ms | 2.9 µs | 875 µs (~307×) |
+| Synthetic, 5000 towers | 0.016 ms | 2.38 ms (~150×) | 8.7 µs | 973 µs (~112×) |
 
-- Demo: `data/demo/synthetic_chennai_towers.csv` plus `data/processed/towers.csv` when the preparer fell back to synthetic.
-- Real: successful `prepare_dataset.py` writes processed OpenCelliD or OSM rows and `data/processed/dataset_meta.json`.
-- Delete `data/processed/towers.csv` to force reload from demo/synthetic.
+With only 94 towers the grid is *slower* than brute force (heap overhead). It wins once the data
+is large. Both always return identical answers. Numbers vary by machine.
 
-## Attribution
+## Edge cases handled
 
-- OpenCelliD: [attribution](https://docs.opencellid.org/docs/attribution), licence CC BY-SA 4.0.
-- OSM: © OpenStreetMap contributors, [ODbL](https://www.openstreetmap.org/copyright).
-- Synthetic demo: generated by this project; do not cite as telecom infrastructure.
-
-## DSA notes (viva)
-
-### 1. Why zone-mapped column blocks?
-
-Uniform lat/lon grids distort east–west distance. Towers are converted to **UTM zone 44N metres**, then dropped into **columns along X** and **blocks along Y**. Each occupied block stores `min_x, max_x, min_y, max_y` and the tower IDs inside it. That is a simple array/hash of spatial summaries — easy to draw on a board, with a correct nearest-neighbour algorithm.
-
-### 2. How min/max summaries discard candidates
-
-For a query point *q*, the Euclidean distance to any tower in a block is at least the distance from *q* to the block’s axis-aligned rectangle. If that lower bound is already worse than the best tower seen, the whole block is skipped. Search **must** inspect neighbouring blocks; otherwise a tower just across a block edge would be missed.
-
-### 3–4. Why a Half-Edge / DCEL?
-
-A list of SciPy triangles is not enough to walk “the three neighbours of this triangle” or “the star of this vertex” without rebuilding adjacency every time. Each **half-edge** stores:
-
-- `origin` — start vertex
-- `twin` — opposite directed edge (absent on the convex-hull boundary)
-- `next` — next edge around the same face (cycle of 3 for triangles)
-- `face` — incident triangle
-
-`twin.twin is self` and `e.next.next.next is e` are the invariants tests check.
-
-### 5. Roaring Bitmaps
-
-Each tower has a stable integer `tower_id`. PyRoaring `BitMap` stores compressed sets for each radio, operator, and source. Active UI filters **intersect** those bitmaps; the resulting IDs constrain the spatial search so the map and the nearest-tower panel stay consistent.
-
-### 6. Complexity (do not claim everything is O(log n))
-
-| Structure | Build | Query (typical local data) | Worst case |
-| --- | --- | --- | --- |
-| Column blocks | Θ(n) | Inspect a neighbourhood of blocks | Θ(n) — all blocks/towers |
-| DCEL from triangulation | Θ(t) on t triangles | Face walk Θ(1) for a triangle; vertex star Θ(degree) | Degenerate input: no faces |
-| Roaring filter | Θ(n) | Intersect/union over selected categories | Linear in bitmap size; still Θ(n) to scan if you materialise every ID |
-
-Expected speed-ups vs brute force are **empirical**. Benchmarks in `scripts/benchmark.py` record actual times.
-
-### 7. Edge cases
-
-- Empty dataset, duplicate coordinates, collinear sites, query outside the grid, range-query radius 0, missing API token, geocoder failure (fall back to map click / manual lat-lon).
-- Voronoi cells are a **nearest-tower partition**, not a radio footprint.
-- Infinite Voronoi rays are clipped to the Chennai rectangle.
-
-### 8. What we implemented vs libraries
-
-- **Us:** DCEL classes and linking, zone-mapped search with AABB pruning, Roaring filter assembly, proximity model, Streamlit/Folium UX, tests.
-- **Libraries:** SciPy Delaunay/Voronoi, PyProj transforms, Shapely clips, PyRoaring container, Folium rendering, Geopy Nominatim.
-
-## Troubleshooting
-
-- **Map click does nothing:** wait for the Streamlit rerun; `st_folium` reports `last_clicked`.
-- **Address search fails:** Nominatim may rate-limit or be unreachable. Use map click or typed coordinates. Cache lives in `.cache/geopy/`.
-- **pyroaring install fails:** the filter module requires it; capture the pip error. Do not pretend Python `set` is a Roaring Bitmap.
-- **OpenCelliD empty:** token missing, HTTP error, or no India MCC rows in the Chennai box — the UI must show synthetic fallback text.
-- **Slow grid:** increase grid resolution (metres) or pan before enabling the overlay.
-
-## Recommended Git milestones (for the team)
-
-Use one GitHub identity per person. Do **not** fabricate co-author commits.
-
-1. `chore: initialize Python project`
-2. `feat: add tower dataset loader`
-3. `feat: implement spatial grid index`
-4. `feat: implement half-edge DCEL`
-5. `feat: add Roaring Bitmap filters`
-6. `feat: add interactive coverage map`
-7. `test: add spatial search and coverage tests`
-
-## Limitations
-
-Proximity `score = 100 * max(0, 1 - distance / assumed_radius)`, combined by **maximum** over candidates. Assumed radii by radio are modelling knobs. No terrain, buildings, frequency, or load are modelled.
+Empty dataset, invalid / out-of-Chennai coordinates, duplicate points, fewer than 3 or collinear
+points (no triangles), query outside the grid, range radius 0, filters that match nothing,
+hull vertices in the DCEL walk.
